@@ -1,0 +1,925 @@
+// ==UserScript==
+// @name         ScrollShot Web Picker & Scroller
+// @namespace    https://scrollshot.local/
+// @version      2.5
+// @description  Wybieranie, przewijanie oraz precyzyjne ukrywanie nakładających się elementów czatu (strzałki skoku, okno promptu i efekt feather) oraz tymczasowe wyłączanie scroll=zoom dla ScrollShot
+// @match        *://*/*
+// @run-at       document-start
+// @grant        GM_xmlhttpRequest
+// @grant        GM_registerMenuCommand
+// @connect      127.0.0.1
+// @connect      localhost
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    const BASE = 'http://127.0.0.1:47821';
+    const TAB_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const SKIP_DECOR_TAGS = new Set([
+        'SCRIPT', 'STYLE', 'NOSCRIPT', 'LINK', 'META',
+        'SVG', 'PATH', 'G', 'CIRCLE', 'RECT', 'LINE', 'POLYGON',
+        'IMG', 'VIDEO', 'CANVAS', 'P', 'PRE', 'CODE',
+        'TEXTAREA', 'INPUT', 'BUTTON'
+    ]);
+    const ZOOM_EVENT_TYPES = new Set([
+        'wheel', 'mousewheel', 'DOMMouseScroll',
+        'gesturestart', 'gesturechange', 'gestureend'
+    ]);
+
+    let picking = false;
+    let captureActive = false;
+    let zoomModeActive = false;
+    let zoomListenersAttached = false;
+    let selectedEl = null;
+    let highlightBox = null;
+    let hoverEl = null;
+    let mutationObserver = null;
+    let rafHideScheduled = false;
+    let sleepResolve = null;
+
+    // Zachowane style do przywrócenia po zakończeniu zrzutu
+    const hiddenMap = new Map(); // Element -> { val, prio }
+    const maskedMap = new Map(); // Element -> { maskVal, maskPrio, wMaskVal, wMaskPrio }
+    const pseudoFixedSet = new Set(); // Elementy z klasą __scrollshot_no_feather__
+    const zoomOverflowMap = new Map(); // Element -> { xVal, xPrio, yVal, yPrio }
+    const savedOnWheelProps = []; // [{ obj, prop, val }]
+
+    // Przechwytywanie addEventListener/removeEventListener, aby wyłączać scroll=zoom wyłącznie w trybie 14 podczas zrzutu
+    const origAddEventListener = EventTarget.prototype.addEventListener;
+    const origRemoveEventListener = EventTarget.prototype.removeEventListener;
+    const listenerWrapMap = new WeakMap();
+
+    EventTarget.prototype.addEventListener = function (type, listener, options) {
+        if (listener && ZOOM_EVENT_TYPES.has(type)) {
+            if (typeof listener === 'function') {
+                let wrapped = listenerWrapMap.get(listener);
+                if (!wrapped) {
+                    wrapped = function (ev) {
+                        if (zoomModeActive && ev && ZOOM_EVENT_TYPES.has(ev.type)) return;
+                        return listener.apply(this, arguments);
+                    };
+                    listenerWrapMap.set(listener, wrapped);
+                }
+                return origAddEventListener.call(this, type, wrapped, options);
+            } else if (typeof listener === 'object' && typeof listener.handleEvent === 'function') {
+                let wrapped = listenerWrapMap.get(listener);
+                if (!wrapped) {
+                    wrapped = {
+                        handleEvent(ev) {
+                            if (zoomModeActive && ev && ZOOM_EVENT_TYPES.has(ev.type)) return;
+                            return listener.handleEvent(ev);
+                        }
+                    };
+                    listenerWrapMap.set(listener, wrapped);
+                }
+                return origAddEventListener.call(this, type, wrapped, options);
+            }
+        }
+        return origAddEventListener.call(this, type, listener, options);
+    };
+
+    EventTarget.prototype.removeEventListener = function (type, listener, options) {
+        if (listener && ZOOM_EVENT_TYPES.has(type)) {
+            const wrapped = listenerWrapMap.get(listener);
+            if (wrapped) {
+                return origRemoveEventListener.call(this, type, wrapped, options);
+            }
+        }
+        return origRemoveEventListener.call(this, type, listener, options);
+    };
+
+    function sleepInterruptible(ms) {
+        return new Promise((resolve) => {
+            function done() {
+                if (sleepResolve === done) sleepResolve = null;
+                clearTimeout(timer);
+                resolve();
+            }
+            const timer = setTimeout(done, ms);
+            sleepResolve = done;
+        });
+    }
+
+    function wakePoll() {
+        if (sleepResolve) {
+            const fn = sleepResolve;
+            sleepResolve = null;
+            fn();
+        }
+    }
+
+    window.addEventListener('focus', wakePoll);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) wakePoll();
+    });
+    window.addEventListener('pagehide', () => {
+        stopOverlayGuard();
+    });
+
+    function req(method, path, body) {
+        return new Promise((resolve) => {
+            GM_xmlhttpRequest({
+                method,
+                url: BASE + path,
+                data: body || undefined,
+                headers: body ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {},
+                timeout: 1500,
+                onload: (r) => resolve(r.responseText || ''),
+                onerror: () => resolve(null),
+                ontimeout: () => resolve(null),
+            });
+        });
+    }
+
+    function encForm(obj) {
+        return Object.entries(obj)
+            .filter(([, v]) => v !== undefined && v !== null)
+            .map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(String(v)))
+            .join('&');
+    }
+
+    function isScrollable(el) {
+        if (!el || el.nodeType !== 1) return false;
+        const st = getComputedStyle(el);
+        const canV = (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'overlay')
+            && el.scrollHeight > el.clientHeight + 4;
+        const canH = (st.overflowX === 'auto' || st.overflowX === 'scroll' || st.overflowX === 'overlay')
+            && el.scrollWidth > el.clientWidth + 4;
+        return canV || canH;
+    }
+
+    function findScrollableTarget(startEl) {
+        let cur = startEl;
+        while (cur && cur !== document.documentElement) {
+            if (isScrollable(cur)) return cur;
+            cur = cur.parentElement;
+        }
+        return document.scrollingElement || document.documentElement;
+    }
+
+    function findScrollableForDir(startEl, dir) {
+        const check = (el) => {
+            if (!el || el.nodeType !== 1) return false;
+            return dir === 'horizontal'
+                ? el.scrollWidth > el.clientWidth + 4
+                : el.scrollHeight > el.clientHeight + 4;
+        };
+
+        if (check(startEl)) return startEl;
+
+        if (startEl && startEl.querySelectorAll) {
+            let best = null;
+            let bestSpan = 0;
+            const nodes = startEl.querySelectorAll('*');
+            for (const node of nodes) {
+                if (!check(node)) continue;
+                const span = dir === 'horizontal'
+                    ? (node.scrollWidth - node.clientWidth)
+                    : (node.scrollHeight - node.clientHeight);
+                if (span > bestSpan) {
+                    bestSpan = span;
+                    best = node;
+                }
+            }
+            if (best) return best;
+        }
+
+        let cur = startEl ? startEl.parentElement : null;
+        while (cur && cur !== document.documentElement) {
+            if (check(cur)) return cur;
+            cur = cur.parentElement;
+        }
+        return document.scrollingElement || document.documentElement;
+    }
+
+    function onZoomOverrideWheel(e) {
+        if (!zoomModeActive) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+
+        if (e.type !== 'wheel' && e.type !== 'mousewheel' && e.type !== 'DOMMouseScroll') {
+            return;
+        }
+
+        let dx = typeof e.deltaX === 'number' ? e.deltaX : 0;
+        let dy = typeof e.deltaY === 'number' ? e.deltaY : 0;
+        if (dx === 0 && dy === 0) {
+            if (typeof e.wheelDeltaX === 'number' || typeof e.wheelDeltaY === 'number') {
+                dx = -(e.wheelDeltaX || 0);
+                dy = -(e.wheelDeltaY || 0);
+            } else if (typeof e.wheelDelta === 'number') {
+                dy = -e.wheelDelta;
+            } else if (typeof e.detail === 'number') {
+                dy = e.detail * 40;
+            }
+        }
+        if (e.deltaMode === 1) {
+            dx *= 40;
+            dy *= 40;
+        } else if (e.deltaMode === 2) {
+            dx *= window.innerWidth * 0.85;
+            dy *= window.innerHeight * 0.85;
+        }
+        if (e.shiftKey && dx === 0 && dy !== 0) {
+            dx = dy;
+            dy = 0;
+        }
+
+        const dir = Math.abs(dx) > Math.abs(dy) ? 'horizontal' : 'vertical';
+        const base = selectedEl || (e.target && e.target.nodeType === 1 ? e.target : null) || document.body || document.documentElement;
+        const target = findScrollableForDir(base, dir);
+        if (target && typeof target.scrollBy === 'function') {
+            target.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+        } else {
+            window.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+        }
+    }
+
+    function saveAndClearOnWheel(obj) {
+        if (!obj) return;
+        for (const prop of ['onwheel', 'onmousewheel']) {
+            try {
+                const val = obj[prop];
+                if (typeof val === 'function') {
+                    savedOnWheelProps.push({ obj, prop, val });
+                    obj[prop] = null;
+                }
+            } catch (_) {}
+        }
+    }
+
+    function unlockOverflowForZoom(el) {
+        if (!el || el.nodeType !== 1 || zoomOverflowMap.has(el)) return;
+        const st = getComputedStyle(el);
+        const needY = (st.overflowY === 'hidden' || st.overflowY === 'clip') && el.scrollHeight > el.clientHeight + 4;
+        const needX = (st.overflowX === 'hidden' || st.overflowX === 'clip') && el.scrollWidth > el.clientWidth + 4;
+        if (!needX && !needY) return;
+
+        zoomOverflowMap.set(el, {
+            xVal: el.style.getPropertyValue('overflow-x'),
+            xPrio: el.style.getPropertyPriority('overflow-x'),
+            yVal: el.style.getPropertyValue('overflow-y'),
+            yPrio: el.style.getPropertyPriority('overflow-y'),
+        });
+        if (needX) el.style.setProperty('overflow-x', 'auto', 'important');
+        if (needY) el.style.setProperty('overflow-y', 'auto', 'important');
+    }
+
+    function enableZoomOverride() {
+        zoomModeActive = true;
+        if (!zoomListenersAttached) {
+            zoomListenersAttached = true;
+            for (const evName of ZOOM_EVENT_TYPES) {
+                origAddEventListener.call(window, evName, onZoomOverrideWheel, { capture: true, passive: false });
+            }
+        }
+
+        const targets = [window, document, document.documentElement, document.body];
+        if (selectedEl) {
+            let cur = selectedEl;
+            for (let i = 0; i < 6 && cur; i++) {
+                targets.push(cur);
+                unlockOverflowForZoom(cur);
+                cur = cur.parentElement;
+            }
+        } else if (document.scrollingElement) {
+            unlockOverflowForZoom(document.scrollingElement);
+            if (document.body) unlockOverflowForZoom(document.body);
+        }
+        for (const t of targets) {
+            saveAndClearOnWheel(t);
+        }
+    }
+
+    function disableZoomOverride() {
+        zoomModeActive = false;
+        if (zoomListenersAttached) {
+            zoomListenersAttached = false;
+            for (const evName of ZOOM_EVENT_TYPES) {
+                origRemoveEventListener.call(window, evName, onZoomOverrideWheel, { capture: true, passive: false });
+            }
+        }
+        while (savedOnWheelProps.length > 0) {
+            const entry = savedOnWheelProps.pop();
+            try {
+                entry.obj[entry.prop] = entry.val;
+            } catch (_) {}
+        }
+        for (const [el, prev] of zoomOverflowMap.entries()) {
+            try {
+                if (prev.xVal) {
+                    el.style.setProperty('overflow-x', prev.xVal, prev.xPrio);
+                } else {
+                    el.style.removeProperty('overflow-x');
+                }
+                if (prev.yVal) {
+                    el.style.setProperty('overflow-y', prev.yVal, prev.yPrio);
+                } else {
+                    el.style.removeProperty('overflow-y');
+                }
+            } catch (_) {}
+        }
+        zoomOverflowMap.clear();
+    }
+
+    function ensureHighlightBox() {
+        if (highlightBox) return highlightBox;
+        if (!document.documentElement) return null;
+        const box = document.createElement('div');
+        box.id = '__scrollshot_picker_box__';
+        box.style.cssText = [
+            'position:fixed',
+            'z-index:2147483647',
+            'pointer-events:none',
+            'border:3px solid #ffe600',
+            'background:rgba(255,230,0,0.12)',
+            'box-sizing:border-box',
+            'display:none'
+        ].join(';');
+        document.documentElement.appendChild(box);
+        highlightBox = box;
+        return box;
+    }
+
+    function ensureFeatherStyle() {
+        if (document.getElementById('__scrollshot_feather_style__')) return;
+        const parent = document.head || document.documentElement;
+        if (!parent) return;
+        const st = document.createElement('style');
+        st.id = '__scrollshot_feather_style__';
+        st.textContent = [
+            '.__scrollshot_no_feather__::before,',
+            '.__scrollshot_no_feather__::after {',
+            '  background: none !important;',
+            '  background-image: none !important;',
+            '  backdrop-filter: none !important;',
+            '  -webkit-backdrop-filter: none !important;',
+            '  box-shadow: none !important;',
+            '  mask-image: none !important;',
+            '  -webkit-mask-image: none !important;',
+            '  opacity: 0 !important;',
+            '}'
+        ].join('\n');
+        parent.appendChild(st);
+    }
+
+    function updateHighlight(el) {
+        const box = ensureHighlightBox();
+        if (!box) return;
+        if (!el) {
+            box.style.display = 'none';
+            return;
+        }
+        const r = el.getBoundingClientRect();
+        box.style.left = r.left + 'px';
+        box.style.top = r.top + 'px';
+        box.style.width = r.width + 'px';
+        box.style.height = r.height + 'px';
+        box.style.display = 'block';
+    }
+
+    function stopPicking() {
+        picking = false;
+        hoverEl = null;
+        if (highlightBox) highlightBox.style.display = 'none';
+        window.removeEventListener('mousemove', onMouseMove, true);
+        window.removeEventListener('click', onClick, true);
+        window.removeEventListener('contextmenu', onCancel, true);
+        window.removeEventListener('keydown', onKeyDown, true);
+    }
+
+    function onMouseMove(e) {
+        if (!picking) return;
+        const raw = document.elementFromPoint(e.clientX, e.clientY);
+        if (!raw || raw === highlightBox) return;
+        hoverEl = findScrollableTarget(raw);
+        updateHighlight(hoverEl);
+    }
+
+    async function onClick(e) {
+        if (!picking) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+
+        const chosen = hoverEl || findScrollableTarget(e.target);
+        selectedEl = chosen;
+        const r = chosen.getBoundingClientRect();
+        stopPicking();
+
+        const payload = encForm({
+            tabId: TAB_ID,
+            title: document.title || '',
+            tag: chosen.tagName.toLowerCase(),
+            left: r.left.toFixed(2),
+            top: r.top.toFixed(2),
+            width: r.width.toFixed(2),
+            height: r.height.toFixed(2),
+            dpr: (window.devicePixelRatio || 1).toFixed(4),
+            innerW: window.innerWidth,
+            innerH: window.innerHeight,
+            sbVX: (r.right - 6).toFixed(2),
+            sbVY: ((r.top + r.bottom) / 2).toFixed(2),
+            sbHX: ((r.left + r.right) / 2).toFixed(2),
+            sbHY: (r.bottom - 6).toFixed(2),
+        });
+        await req('POST', '/select', payload);
+    }
+
+    async function onCancel(e) {
+        if (!picking) return;
+        e.preventDefault();
+        e.stopPropagation();
+        stopPicking();
+        await req('POST', '/cancel_pick', '');
+    }
+
+    function onKeyDown(e) {
+        if (!picking) return;
+        if (e.key === 'Escape') {
+            onCancel(e);
+        }
+    }
+
+    function startPicking() {
+        if (picking) return;
+        restoreOverlappingElements();
+        picking = true;
+        window.addEventListener('mousemove', onMouseMove, true);
+        window.addEventListener('click', onClick, true);
+        window.addEventListener('contextmenu', onCancel, true);
+        window.addEventListener('keydown', onKeyDown, true);
+    }
+
+    function rectsIntersect(a, b) {
+        return a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom;
+    }
+
+    function nonInputTextLen(root) {
+        if (!root) return 0;
+        let len = 0;
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+        let node;
+        while ((node = walker.nextNode())) {
+            const val = node.nodeValue;
+            if (!val || !val.trim()) continue;
+            const p = node.parentElement;
+            if (!p) continue;
+            if (p.closest('textarea, input, [contenteditable="true"], button, [role="button"], script, style, noscript')) {
+                continue;
+            }
+            len += val.trim().length;
+            if (len > 200) break;
+        }
+        return len;
+    }
+
+    function hasMessageNodes(el) {
+        if (!el) return false;
+        if (el.matches('[data-message-author-role], article, [data-testid*="message"], pre, code')) {
+            return true;
+        }
+        return !!el.querySelector('[data-message-author-role], article, [data-testid*="message"], pre');
+    }
+
+    function hasVisualBackdrop(st) {
+        const hasGrad = !!(st.backgroundImage && st.backgroundImage.includes('gradient'));
+        const hasBlur = !!(
+            (st.backdropFilter && st.backdropFilter !== 'none') ||
+            (st.webkitBackdropFilter && st.webkitBackdropFilter !== 'none')
+        );
+        const hasShadow = !!(st.boxShadow && st.boxShadow !== 'none');
+        const hasBg = !!(
+            st.backgroundColor &&
+            st.backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+            st.backgroundColor !== 'transparent'
+        );
+        return hasGrad || hasBlur || hasShadow || hasBg;
+    }
+
+    function hasVisualFeather(st) {
+        const hasGrad = !!(st.backgroundImage && st.backgroundImage.includes('gradient'));
+        const hasBlur = !!(
+            (st.backdropFilter && st.backdropFilter !== 'none') ||
+            (st.webkitBackdropFilter && st.webkitBackdropFilter !== 'none')
+        );
+        const hasShadow = !!(st.boxShadow && st.boxShadow !== 'none');
+        const hasMask = !!(
+            (st.maskImage && st.maskImage !== 'none') ||
+            (st.webkitMaskImage && st.webkitMaskImage !== 'none')
+        );
+        return hasGrad || hasBlur || hasShadow || hasMask;
+    }
+
+    function hideElement(el) {
+        if (!el || el.nodeType !== 1) return;
+        if (el === document.documentElement || el === document.body || el === highlightBox) return;
+        if (selectedEl && (el === selectedEl || el.contains(selectedEl))) return;
+        if (hiddenMap.has(el)) return;
+
+        hiddenMap.set(el, {
+            val: el.style.getPropertyValue('visibility'),
+            prio: el.style.getPropertyPriority('visibility'),
+        });
+        el.style.setProperty('visibility', 'hidden', 'important');
+    }
+
+    function stripMaskImage(el) {
+        if (!el || el.nodeType !== 1 || maskedMap.has(el)) return;
+        const st = getComputedStyle(el);
+        const m1 = st.maskImage || 'none';
+        const m2 = st.webkitMaskImage || 'none';
+        if (m1 === 'none' && m2 === 'none') return;
+
+        maskedMap.set(el, {
+            maskVal: el.style.getPropertyValue('mask-image'),
+            maskPrio: el.style.getPropertyPriority('mask-image'),
+            wMaskVal: el.style.getPropertyValue('-webkit-mask-image'),
+            wMaskPrio: el.style.getPropertyPriority('-webkit-mask-image'),
+        });
+        el.style.setProperty('mask-image', 'none', 'important');
+        el.style.setProperty('-webkit-mask-image', 'none', 'important');
+    }
+
+    function suppressPseudoFeatherIfNeeded(el) {
+        if (!el || el.nodeType !== 1 || pseudoFixedSet.has(el)) return;
+        for (const pseudo of ['::before', '::after']) {
+            const pst = getComputedStyle(el, pseudo);
+            if (!pst || pst.content === 'none') continue;
+            const hasGrad = !!(pst.backgroundImage && pst.backgroundImage.includes('gradient'));
+            const hasBlur = !!(
+                (pst.backdropFilter && pst.backdropFilter !== 'none') ||
+                (pst.webkitBackdropFilter && pst.webkitBackdropFilter !== 'none')
+            );
+            const hasMask = !!(
+                (pst.maskImage && pst.maskImage !== 'none') ||
+                (pst.webkitMaskImage && pst.webkitMaskImage !== 'none')
+            );
+            const hasShadow = !!(pst.boxShadow && pst.boxShadow !== 'none');
+            if (hasGrad || hasBlur || hasMask || hasShadow) {
+                ensureFeatherStyle();
+                el.classList.add('__scrollshot_no_feather__');
+                pseudoFixedSet.add(el);
+                break;
+            }
+        }
+    }
+
+    function restoreOverlappingElements() {
+        for (const [el, prev] of hiddenMap.entries()) {
+            try {
+                if (prev.val) {
+                    el.style.setProperty('visibility', prev.val, prev.prio);
+                } else {
+                    el.style.removeProperty('visibility');
+                }
+            } catch (_) {}
+        }
+        hiddenMap.clear();
+
+        for (const [el, prev] of maskedMap.entries()) {
+            try {
+                if (prev.maskVal) {
+                    el.style.setProperty('mask-image', prev.maskVal, prev.maskPrio);
+                } else {
+                    el.style.removeProperty('mask-image');
+                }
+                if (prev.wMaskVal) {
+                    el.style.setProperty('-webkit-mask-image', prev.wMaskVal, prev.wMaskPrio);
+                } else {
+                    el.style.removeProperty('-webkit-mask-image');
+                }
+            } catch (_) {}
+        }
+        maskedMap.clear();
+
+        for (const el of pseudoFixedSet) {
+            try {
+                el.classList.remove('__scrollshot_no_feather__');
+            } catch (_) {}
+        }
+        pseudoFixedSet.clear();
+    }
+
+    function climbSafeComposerContainer(el, target, tr) {
+        let cur = el;
+        while (
+            cur.parentElement &&
+            cur.parentElement !== document.body &&
+            cur.parentElement !== document.documentElement &&
+            cur.parentElement !== target &&
+            !cur.parentElement.contains(target)
+        ) {
+            const p = cur.parentElement;
+            if (hasMessageNodes(p) || nonInputTextLen(p) > 140) break;
+            const pst = getComputedStyle(p);
+            const pr = p.getBoundingClientRect();
+            const isFloating = pst.position === 'fixed' || pst.position === 'sticky' || pst.position === 'absolute';
+            const compactHeight = pr.height <= Math.max(260, tr.height * 0.45);
+            if (isFloating || compactHeight || hasVisualBackdrop(pst)) {
+                cur = p;
+            } else {
+                break;
+            }
+        }
+        return cur;
+    }
+
+    function isFeatherDecorNode(el, tr) {
+        if (!el || el.nodeType !== 1) return false;
+        if (SKIP_DECOR_TAGS.has(el.tagName)) return false;
+        if (el === selectedEl || el.contains(selectedEl) || el === highlightBox) return false;
+        if (nonInputTextLen(el) > 0) return false;
+        if (el.querySelector('img, video, canvas, svg, textarea, input, [contenteditable="true"], p, pre, code, article, [data-message-author-role]')) {
+            return false;
+        }
+        const r = el.getBoundingClientRect();
+        if (r.width < 12 || r.height < 6 || !rectsIntersect(r, tr)) return false;
+        if (r.height > tr.height * 0.48) return false;
+
+        const st = getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden') return false;
+        const isOverlayStyle = (
+            st.pointerEvents === 'none' ||
+            st.position === 'fixed' ||
+            st.position === 'sticky' ||
+            st.position === 'absolute'
+        );
+        return isOverlayStyle && hasVisualFeather(st);
+    }
+
+    function isJumpArrowButton(el, tr) {
+        if (!el || el.nodeType !== 1) return false;
+        if (el === selectedEl || el.contains(selectedEl)) return false;
+        if (el.closest('[data-message-author-role], article, [class*="message-action"], [data-testid*="action"]')) {
+            return false;
+        }
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0 || r.width > 96 || r.height > 96) return false;
+        if (!rectsIntersect(r, tr)) return false;
+
+        const txt = (el.innerText || '').trim();
+        if (txt.length > 15) return false;
+
+        const nearEdge = (r.bottom >= tr.bottom - tr.height * 0.30) || (r.top <= tr.top + tr.height * 0.22);
+        if (!nearEdge) return false;
+
+        const label = (
+            (el.getAttribute('aria-label') || '') + ' ' +
+            (el.getAttribute('title') || '') + ' ' +
+            (el.getAttribute('data-testid') || '')
+        ).toLowerCase();
+        const hasArrowCue = /scroll|bottom|top|down|up|jump|dół|gór|przewiń|skok/.test(label)
+            || !!el.querySelector('svg')
+            || /[↓↑▼▲⬇⬆]/.test(txt);
+        if (!hasArrowCue) return false;
+
+        let cur = el;
+        for (let i = 0; i < 4 && cur && cur !== selectedEl && !cur.contains(selectedEl); i++) {
+            const st = getComputedStyle(cur);
+            if (st.position === 'fixed' || st.position === 'sticky' || st.position === 'absolute') {
+                return true;
+            }
+            cur = cur.parentElement;
+        }
+        return false;
+    }
+
+    function hideOverlappingElements() {
+        if (!selectedEl || !document.contains(selectedEl)) return;
+        const tr = selectedEl.getBoundingClientRect();
+        if (tr.width < 10 || tr.height < 10) return;
+
+        // 1. Usuń efekt feather realizowany przez CSS mask-image oraz ::before / ::after
+        //    na wybranym kontenerze, przodkach i elementach wewnętrznych (np. sticky turn).
+        let anc = selectedEl;
+        for (let i = 0; i < 6 && anc && anc !== document.documentElement; i++) {
+            stripMaskImage(anc);
+            suppressPseudoFeatherIfNeeded(anc);
+            anc = anc.parentElement;
+        }
+        for (const child of selectedEl.children) {
+            const cr = child.getBoundingClientRect();
+            const cst = getComputedStyle(child);
+            if (cr.height > tr.height * 0.35 || (cst.maskImage && cst.maskImage.includes('gradient'))) {
+                stripMaskImage(child);
+                suppressPseudoFeatherIfNeeded(child);
+            }
+        }
+
+        // 2. Ukryj okna/pola wpisywania promptu nakładające się na wybrany obszar
+        //    wraz z ich pojemnikami tła, blur i gradientem (feather).
+        const promptInputs = document.querySelectorAll('textarea, [contenteditable="true"], form');
+        const hiddenComposers = [];
+        for (const inp of promptInputs) {
+            if (inp === selectedEl || inp.contains(selectedEl)) continue;
+            if (inp.closest('[data-message-author-role], article') && inp.tagName === 'FORM') continue;
+            const r = inp.getBoundingClientRect();
+            if (r.width < 20 || r.height < 16 || !rectsIntersect(r, tr)) continue;
+
+            const container = climbSafeComposerContainer(inp, selectedEl, tr);
+            if (hasMessageNodes(container) || nonInputTextLen(container) > 140) continue;
+
+            hideElement(container);
+            suppressPseudoFeatherIfNeeded(container);
+            hiddenComposers.push(container);
+
+            if (container.parentElement) {
+                for (const sib of container.parentElement.children) {
+                    if (sib === container) continue;
+                    if (isFeatherDecorNode(sib, tr)) {
+                        hideElement(sib);
+                    }
+                }
+            }
+        }
+
+        // 3. Ukryj pływające strzałki „skok w dół / w górę”
+        const btns = document.querySelectorAll('button, [role="button"]');
+        for (const btn of btns) {
+            if (!isJumpArrowButton(btn, tr)) continue;
+            let wrap = btn;
+            while (
+                wrap.parentElement &&
+                wrap.parentElement !== selectedEl &&
+                !wrap.parentElement.contains(selectedEl) &&
+                wrap.parentElement !== document.body
+            ) {
+                const p = wrap.parentElement;
+                const pr = p.getBoundingClientRect();
+                const pst = getComputedStyle(p);
+                if (
+                    pr.width <= 160 &&
+                    pr.height <= 160 &&
+                    nonInputTextLen(p) <= 15 &&
+                    !hasMessageNodes(p) &&
+                    (pst.position === 'fixed' || pst.position === 'sticky' || pst.position === 'absolute')
+                ) {
+                    wrap = p;
+                } else {
+                    break;
+                }
+            }
+            hideElement(wrap);
+        }
+
+        // 4. Przeszukaj okolice kontenera czatu (w tym komponenty Angulara ms-*)
+        //    w poszukiwaniu warstw feather oraz pseudoelementów na elementach sticky/fixed.
+        let searchRoot = selectedEl;
+        for (let i = 0; i < 4 && searchRoot.parentElement && searchRoot.parentElement !== document.body; i++) {
+            searchRoot = searchRoot.parentElement;
+        }
+        const allNodes = searchRoot.querySelectorAll('*');
+        for (const el of allNodes) {
+            if (SKIP_DECOR_TAGS.has(el.tagName)) continue;
+            if (isFeatherDecorNode(el, tr)) {
+                hideElement(el);
+                continue;
+            }
+            const st = getComputedStyle(el);
+            if (st.position === 'sticky' || st.position === 'fixed') {
+                stripMaskImage(el);
+                suppressPseudoFeatherIfNeeded(el);
+            }
+        }
+        for (const el of document.body ? document.body.children : []) {
+            if (isFeatherDecorNode(el, tr)) {
+                hideElement(el);
+            }
+        }
+        for (const comp of hiddenComposers) {
+            if (comp.parentElement) {
+                suppressPseudoFeatherIfNeeded(comp.parentElement);
+            }
+        }
+    }
+
+    function startOverlayGuard(zoomFlag) {
+        captureActive = true;
+        if (zoomFlag) {
+            enableZoomOverride();
+        } else if (zoomModeActive) {
+            disableZoomOverride();
+        }
+        hideOverlappingElements();
+        if (!mutationObserver && document.documentElement) {
+            mutationObserver = new MutationObserver(() => {
+                if (!captureActive || rafHideScheduled) return;
+                rafHideScheduled = true;
+                requestAnimationFrame(() => {
+                    rafHideScheduled = false;
+                    if (captureActive) hideOverlappingElements();
+                });
+            });
+            mutationObserver.observe(document.documentElement, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['style', 'class', 'hidden'],
+            });
+        }
+    }
+
+    function stopOverlayGuard() {
+        const hadZoom = zoomModeActive || zoomListenersAttached || zoomOverflowMap.size > 0 || savedOnWheelProps.length > 0;
+        if (!captureActive && !hadZoom && hiddenMap.size === 0 && maskedMap.size === 0 && pseudoFixedSet.size === 0) {
+            return;
+        }
+        captureActive = false;
+        if (hadZoom) {
+            disableZoomOverride();
+        }
+        if (mutationObserver) {
+            mutationObserver.disconnect();
+            mutationObserver = null;
+        }
+        restoreOverlappingElements();
+    }
+
+    async function performScroll(stepCss, dir, zoomFlag) {
+        startOverlayGuard(zoomFlag);
+
+        let el = selectedEl || document.scrollingElement || document.documentElement;
+        if (zoomFlag && el) {
+            const maxSelf = dir === 'horizontal'
+                ? Math.max(0, el.scrollWidth - el.clientWidth)
+                : Math.max(0, el.scrollHeight - el.clientHeight);
+            if (maxSelf <= 1) {
+                el = findScrollableForDir(el, dir);
+                if (el) unlockOverflowForZoom(el);
+            }
+        }
+
+        let moved = false;
+        let atEnd = false;
+        if (dir === 'horizontal') {
+            const before = el.scrollLeft;
+            const maxS = Math.max(0, el.scrollWidth - el.clientWidth);
+            el.scrollTo({ left: Math.min(maxS, before + stepCss), behavior: 'instant' });
+            const after = el.scrollLeft;
+            moved = Math.abs(after - before) >= 1;
+            atEnd = after >= maxS - 2;
+        } else {
+            const before = el.scrollTop;
+            const maxS = Math.max(0, el.scrollHeight - el.clientHeight);
+            el.scrollTo({ top: Math.min(maxS, before + stepCss), behavior: 'instant' });
+            const after = el.scrollTop;
+            moved = Math.abs(after - before) >= 1;
+            atEnd = after >= maxS - 2;
+        }
+
+        await new Promise((r) => requestAnimationFrame(() => {
+            hideOverlappingElements();
+            requestAnimationFrame(r);
+        }));
+
+        await req('POST', '/scrolled', encForm({
+            moved: moved ? 1 : 0,
+            atEnd: atEnd ? 1 : 0,
+        }));
+    }
+
+    async function pollLoop() {
+        while (true) {
+            const vis = document.visibilityState === 'visible' ? 1 : 0;
+            const foc = document.hasFocus() ? 1 : 0;
+            const qs = `?tab=${encodeURIComponent(TAB_ID)}&vis=${vis}&foc=${foc}`;
+            const txt = await req('GET', '/poll' + qs);
+            if (txt === null) {
+                stopOverlayGuard();
+                await sleepInterruptible(400);
+                continue;
+            }
+            const map = {};
+            for (const line of txt.split('\n')) {
+                const idx = line.indexOf('=');
+                if (idx > 0) map[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+            }
+
+            const zoomFlag = map.zoom === '1';
+
+            if (map.cmd === 'pick') {
+                stopOverlayGuard();
+                startPicking();
+            } else if (map.cmd === 'scroll') {
+                const step = parseFloat(map.step || '300');
+                const dir = map.dir || 'vertical';
+                await performScroll(step, dir, zoomFlag);
+            } else if (map.cmd === 'active') {
+                startOverlayGuard(zoomFlag);
+            } else {
+                stopOverlayGuard();
+            }
+
+            const delay = captureActive ? 70 : (vis ? 120 : 350);
+            await sleepInterruptible(delay);
+        }
+    }
+
+    if (typeof GM_registerMenuCommand === 'function') {
+        GM_registerMenuCommand('ScrollShot: Wybierz element do zrzutu', startPicking);
+    }
+
+    pollLoop();
+})();
