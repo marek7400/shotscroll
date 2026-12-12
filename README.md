@@ -197,3 +197,5 @@ Gotowy plik wykonywalny powstanie w `target/release/scrollshot.exe`.
 - [`enigo`](https://crates.io/crates/enigo) `0.4` — emulacja klawiatury i myszy
 - [`anyhow`](https://crates.io/crates/anyhow) `1.0` — obsługa błędów
 - [`windows`](https://crates.io/crates/windows) `0.58` — Win32 API, UI Automation, obsługa DPI oraz niskopoziomowe hooki myszy
+
+- 
